@@ -51,18 +51,13 @@ class DepthEstimator(context: Context) : Closeable {
         val input = ByteBuffer.allocateDirect(inputTensor.numBytes())
             .order(ByteOrder.nativeOrder())
 
-        fun writeChannel(value: Int) {
+        fun writeChannel(value: Int, channel: Int) {
             when (inputTensor.dataType()) {
                 DataType.UINT8 -> input.put(value.toByte())
                 DataType.FLOAT32 -> {
-                    val channelIndex = when (input.position() % 12) {
-                        0, 1, 2, 3 -> 0
-                        4, 5, 6, 7 -> 1
-                        else -> 2
-                    }
                     val normalized = value / 255f
-                    val mean = floatArrayOf(0.485f, 0.456f, 0.406f)[channelIndex]
-                    val std = floatArrayOf(0.229f, 0.224f, 0.225f)[channelIndex]
+                    val mean = floatArrayOf(0.485f, 0.456f, 0.406f)[channel]
+                    val std = floatArrayOf(0.229f, 0.224f, 0.225f)[channel]
                     input.putFloat((normalized - mean) / std)
                 }
                 else -> error("Unsupported model input type: ${inputTensor.dataType()}")
@@ -77,14 +72,14 @@ class DepthEstimator(context: Context) : Closeable {
                         1 -> Color.green(color)
                         else -> Color.blue(color)
                     }
-                    writeChannel(value)
+                    writeChannel(value, channel)
                 }
             }
         } else {
             for (color in pixels) {
-                writeChannel(Color.red(color))
-                writeChannel(Color.green(color))
-                writeChannel(Color.blue(color))
+                writeChannel(Color.red(color), 0)
+                writeChannel(Color.green(color), 1)
+                writeChannel(Color.blue(color), 2)
             }
         }
         input.rewind()
