@@ -152,17 +152,71 @@ private class DepthRenderer(
     private lateinit var surface: EGLSurface
     private var program = 0
     private var photoTexture = 0
-    private var depthTexture = 0
-    private var position: FloatBuffer
-    private var texCoord: FloatBuffer
+    private var mesh: FloatBuffer
+    private lateinit var indices: java.nio.ShortBuffer
+    private val grid = 128
+    private val vertexCount = (grid + 1) * (grid + 1)
+    private val strideFloats = 5
+    private val depthValues = FloatArray(vertexCount)
+    private val meshValues = FloatArray(vertexCount * strideFloats)
     private var imageAspect = 1f
     private var viewAspect = 1f
 
     init {
-        val vertices = floatArrayOf(-1f,-1f, 1f,-1f, -1f,1f, 1f,1f)
-        val coords = floatArrayOf(0f,1f, 1f,1f, 0f,0f, 1f,0f)
-        position = buffer(vertices)
-        texCoord = buffer(coords)
+        val photo = BitmapFactory.decodeFile(photoFile.absolutePath) ?: error("Wallpaper photo missing")
+        val depth = BitmapFactory.decodeFile(depthFile.absolutePath) ?: error("Wallpaper depth map missing")
+        imageAspect = photo.width.toFloat() / photo.height.toFloat()
+
+        // Sample the saved depth map once. The wallpaper render loop does no AI inference.
+        for (row in 0..grid) {
+            for (column in 0..grid) {
+                val x = (column.toFloat() / grid * (depth.width - 1)).toInt()
+                val y = (row.toFloat() / grid * (depth.height - 1)).toInt()
+                val color = depth.getPixel(x, y)
+                depthValues[row * (grid + 1) + column] =
+                    (android.graphics.Color.red(color) / 255f - 0.5f) * 2f
+            }
+        }
+        depth.recycle()
+
+        var vertex = 0
+        for (row in 0..grid) {
+            for (column in 0..grid) {
+                val x = column.toFloat() / grid * 2f - 1f
+                val y = 1f - row.toFloat() / grid * 2f
+                val u = column.toFloat() / grid
+                val v = row.toFloat() / grid
+                val offset = vertex * strideFloats
+                meshValues[offset] = x
+                meshValues[offset + 1] = y
+                meshValues[offset + 2] = depthValues[vertex] * 0.18f
+                meshValues[offset + 3] = u
+                meshValues[offset + 4] = v
+                vertex++
+            }
+        }
+
+        val indexArray = ShortArray(grid * grid * 6)
+        var index = 0
+        for (row in 0 until grid) {
+            for (column in 0 until grid) {
+                val topLeft = row * (grid + 1) + column
+                val topRight = topLeft + 1
+                val bottomLeft = topLeft + grid + 1
+                val bottomRight = bottomLeft + 1
+                indexArray[index++] = topLeft.toShort()
+                indexArray[index++] = bottomLeft.toShort()
+                indexArray[index++] = topRight.toShort()
+                indexArray[index++] = topRight.toShort()
+                indexArray[index++] = bottomLeft.toShort()
+                indexArray[index++] = bottomRight.toShort()
+            }
+        }
+        indices = ByteBuffer.allocateDirect(indexArray.size * 2)
+            .order(ByteOrder.nativeOrder()).asShortBuffer().put(indexArray).apply { position(0) }
+        mesh = ByteBuffer.allocateDirect(meshValues.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+
         val versions = IntArray(2)
         check(egl.eglInitialize(display, versions))
         val configs = arrayOfNulls<EGLConfig>(1)
@@ -177,9 +231,6 @@ private class DepthRenderer(
         check(egl.eglMakeCurrent(display, surface, surface, context))
         program = createProgram(VERTEX, FRAGMENT)
         photoTexture = loadTexture(photoFile)
-        depthTexture = loadTexture(depthFile)
-        val photo = BitmapFactory.decodeFile(photoFile.absolutePath) ?: error("Wallpaper photo missing")
-        imageAspect = photo.width.toFloat() / photo.height
         photo.recycle()
     }
 
@@ -190,26 +241,52 @@ private class DepthRenderer(
         viewAspect = w.toFloat() / h
         GLES20.glViewport(0, 0, w, h)
         GLES20.glClearColor(0f,0f,0f,1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+
+        // Move actual subdivided surface vertices. Texture coordinates stay attached to the mesh.
+        for (vertex in 0 until vertexCount) {
+            val offset = vertex * strideFloats
+            val depth = depthValues[vertex]
+            meshValues[offset] = meshValues[offset] // base x is retained between frames below
+            val column = vertex % (grid + 1)
+            val row = vertex / (grid + 1)
+            val baseX = column.toFloat() / grid * 2f - 1f
+            val baseY = 1f - row.toFloat() / grid * 2f
+            meshValues[offset] = baseX + x * depth * 0.22f
+            meshValues[offset + 1] = baseY + y * depth * 0.22f
+            meshValues[offset + 2] = depth * 0.18f
+        }
+        mesh.position(0)
+        mesh.put(meshValues)
+        mesh.position(0)
+
         GLES20.glUseProgram(program)
+        val strideBytes = strideFloats * 4
         val p = GLES20.glGetAttribLocation(program, "aPosition")
         val t = GLES20.glGetAttribLocation(program, "aTexCoord")
-        position.position(0); GLES20.glEnableVertexAttribArray(p); GLES20.glVertexAttribPointer(p,2,GLES20.GL_FLOAT,false,0,position)
-        texCoord.position(0); GLES20.glEnableVertexAttribArray(t); GLES20.glVertexAttribPointer(t,2,GLES20.GL_FLOAT,false,0,texCoord)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, photoTexture)
+        GLES20.glEnableVertexAttribArray(p)
+        GLES20.glVertexAttribPointer(p,3,GLES20.GL_FLOAT,false,strideBytes,mesh)
+        mesh.position(3)
+        GLES20.glEnableVertexAttribArray(t)
+        GLES20.glVertexAttribPointer(t,2,GLES20.GL_FLOAT,false,strideBytes,mesh)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, photoTexture)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"uPhoto"),0)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"uDepth"),1)
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(program,"uMotion"),x,y)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"uImageAspect"),imageAspect)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"uViewAspect"),viewAspect)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
+        indices.position(0)
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, grid * grid * 6, GLES20.GL_UNSIGNED_SHORT, indices)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         egl.eglSwapBuffers(display,surface)
     }
 
     fun close() {
         if (display != EGL10.EGL_NO_DISPLAY) {
             egl.eglMakeCurrent(display,EGL10.EGL_NO_SURFACE,EGL10.EGL_NO_SURFACE,EGL10.EGL_NO_CONTEXT)
+            if (photoTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(photoTexture), 0)
+            if (program != 0) GLES20.glDeleteProgram(program)
             if (::surface.isInitialized) egl.eglDestroySurface(display,surface)
             if (::context.isInitialized) egl.eglDestroyContext(display,context)
             egl.eglTerminate(display)
@@ -218,35 +295,44 @@ private class DepthRenderer(
 
     private fun loadTexture(file: File): Int {
         val bitmap = BitmapFactory.decodeFile(file.absolutePath) ?: error("Wallpaper image missing: ${file.name}")
-        val ids = IntArray(1); GLES20.glGenTextures(1,ids,0)
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1,ids,0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,ids[0])
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MIN_FILTER,GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_WRAP_S,GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE)
-        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D,0,bitmap,0); bitmap.recycle()
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D,0,bitmap,0)
+        bitmap.recycle()
         return ids[0]
     }
 
-    private fun buffer(values: FloatArray): FloatBuffer = ByteBuffer.allocateDirect(values.size*4)
-        .order(ByteOrder.nativeOrder()).asFloatBuffer().put(values).apply { position(0) }
-
     private fun createProgram(vertex: String, fragment: String): Int {
         fun shader(type: Int, source: String): Int {
-            val id = GLES20.glCreateShader(type); GLES20.glShaderSource(id,source); GLES20.glCompileShader(id)
-            val status = IntArray(1); GLES20.glGetShaderiv(id,GLES20.GL_COMPILE_STATUS,status,0)
+            val id = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(id,source)
+            GLES20.glCompileShader(id)
+            val status = IntArray(1)
+            GLES20.glGetShaderiv(id,GLES20.GL_COMPILE_STATUS,status,0)
             check(status[0] == GLES20.GL_TRUE) { GLES20.glGetShaderInfoLog(id) }
             return id
         }
-        val v = shader(GLES20.GL_VERTEX_SHADER,vertex); val f = shader(GLES20.GL_FRAGMENT_SHADER,fragment)
-        val id = GLES20.glCreateProgram(); GLES20.glAttachShader(id,v); GLES20.glAttachShader(id,f); GLES20.glLinkProgram(id)
-        val status = IntArray(1); GLES20.glGetProgramiv(id,GLES20.GL_LINK_STATUS,status,0)
+        val v = shader(GLES20.GL_VERTEX_SHADER,vertex)
+        val f = shader(GLES20.GL_FRAGMENT_SHADER,fragment)
+        val id = GLES20.glCreateProgram()
+        GLES20.glAttachShader(id,v)
+        GLES20.glAttachShader(id,f)
+        GLES20.glLinkProgram(id)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(id,GLES20.GL_LINK_STATUS,status,0)
         check(status[0] == GLES20.GL_TRUE) { GLES20.glGetProgramInfoLog(id) }
-        GLES20.glDeleteShader(v); GLES20.glDeleteShader(f); return id
+        GLES20.glDeleteShader(v)
+        GLES20.glDeleteShader(f)
+        return id
     }
 
     companion object {
-        private const val VERTEX = "attribute vec2 aPosition; attribute vec2 aTexCoord; varying vec2 vUv; void main(){ gl_Position=vec4(aPosition,0.0,1.0); vUv=aTexCoord; }"
-        private const val FRAGMENT = "precision mediump float; varying vec2 vUv; uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform vec2 uMotion; uniform float uImageAspect; uniform float uViewAspect; void main(){ vec2 uv=vUv; if(uImageAspect>uViewAspect){ float scale=uViewAspect/uImageAspect; uv.x=(uv.x-0.5)*scale+0.5; } else { float scale=uImageAspect/uViewAspect; uv.y=(uv.y-0.5)*scale+0.5; } uv=(uv-0.5)*0.90+0.5; float d=texture2D(uDepth,uv).r; float centeredDepth=clamp((d-0.5)*1.35,-0.70,0.70); vec2 displaced=uv+centeredDepth*uMotion*0.14; displaced=clamp(displaced,vec2(0.002),vec2(0.998)); gl_FragColor=texture2D(uPhoto,displaced); }"
+        private const val VERTEX = "attribute vec3 aPosition; attribute vec2 aTexCoord; varying vec2 vUv; void main(){ gl_Position=vec4(aPosition,1.0); vUv=aTexCoord; }"
+        private const val FRAGMENT = "precision mediump float; varying vec2 vUv; uniform sampler2D uPhoto; uniform float uImageAspect; uniform float uViewAspect; void main(){ vec2 uv=vUv; if(uImageAspect>uViewAspect){ float scale=uViewAspect/uImageAspect; uv.x=(uv.x-0.5)*scale+0.5; } else { float scale=uImageAspect/uViewAspect; uv.y=(uv.y-0.5)*scale+0.5; } uv=(uv-0.5)*0.94+0.5; gl_FragColor=texture2D(uPhoto,clamp(uv,vec2(0.001),vec2(0.999))); }"
     }
 }
