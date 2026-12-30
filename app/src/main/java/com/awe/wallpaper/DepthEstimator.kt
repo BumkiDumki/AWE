@@ -48,7 +48,7 @@ class DepthEstimator(context: Context) : Closeable {
         val pixels = IntArray(width * height)
         resized.getPixels(pixels, 0, width, 0, 0, width, height)
 
-        val input = ByteBuffer.allocateDirect(width * height * 3 * 4)
+        val input = ByteBuffer.allocateDirect(inputTensor.numBytes())
             .order(ByteOrder.nativeOrder())
 
         fun writeChannel(value: Int) {
@@ -82,7 +82,7 @@ class DepthEstimator(context: Context) : Closeable {
         val outputTensor = interpreter.getOutputTensor(0)
         val outputShape = outputTensor.shape()
         val outputCount = outputShape.fold(1) { total, dimension -> total * dimension }
-        val outputBuffer = ByteBuffer.allocateDirect(outputCount * 4)
+        val outputBuffer = ByteBuffer.allocateDirect(outputTensor.numBytes())
             .order(ByteOrder.nativeOrder())
         interpreter.run(input, outputBuffer)
         outputBuffer.rewind()
