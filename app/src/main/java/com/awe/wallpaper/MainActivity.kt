@@ -1,6 +1,8 @@
 package com.awe.wallpaper
 
 import android.app.Activity
+import android.app.WallpaperManager
+import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -26,7 +28,9 @@ class MainActivity : Activity() {
     private lateinit var depthView: ImageView
     private lateinit var progress: ProgressBar
     private lateinit var saveButton: Button
+    private lateinit var applyButton: Button
     private var latestDepth: Bitmap? = null
+    private var latestPhoto: Bitmap? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,6 +80,11 @@ class MainActivity : Activity() {
             isEnabled = false
             setOnClickListener { saveDepthMap() }
         }
+        applyButton = Button(this).apply {
+            text = "Apply as live wallpaper"
+            isEnabled = false
+            setOnClickListener { applyLiveWallpaper() }
+        }
 
         content.addView(title, matchWidth())
         content.addView(subtitle, matchWidth())
@@ -87,6 +96,7 @@ class MainActivity : Activity() {
         content.addView(sectionLabel("Generated depth map"))
         content.addView(depthView, imageLayout())
         content.addView(saveButton, matchWidth())
+        content.addView(applyButton, matchWidth())
 
         scroll.addView(content)
         root.addView(scroll)
@@ -128,6 +138,7 @@ class MainActivity : Activity() {
     private fun processPhoto(uri: Uri) {
         progress.visibility = View.VISIBLE
         saveButton.isEnabled = false
+        applyButton.isEnabled = false
         status.text = "Loading photo…"
 
         executor.execute {
@@ -156,6 +167,8 @@ class MainActivity : Activity() {
                     originalView.setImageBitmap(scaled)
                     depthView.setImageBitmap(depth)
                     latestDepth = depth
+                    latestPhoto = scaled
+                    applyButton.isEnabled = true
                     progress.visibility = View.GONE
                     saveButton.isEnabled = true
                     status.text = "Depth map generated. This is relative depth, not measured distance."
@@ -166,6 +179,52 @@ class MainActivity : Activity() {
                     status.text = "Could not generate depth: ${error.message ?: "unknown error"}"
                 }
             }
+        }
+    }
+
+    private fun applyLiveWallpaper() {
+        val photo = latestPhoto
+        val depth = latestDepth
+        if (photo == null || depth == null) {
+            status.text = "Generate a depth map before applying wallpaper."
+            return
+        }
+        progress.visibility = View.VISIBLE
+        status.text = "Preparing live wallpaper…"
+        executor.execute {
+            try {
+                writePrivateBitmap(photo, "awe_wallpaper_photo.png")
+                writePrivateBitmap(depth, "awe_wallpaper_depth.png")
+                runOnUiThread {
+                    progress.visibility = View.GONE
+                    try {
+                        val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+                            putExtra(
+                                WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                                ComponentName(this@MainActivity, DepthLiveWallpaperService::class.java)
+                            )
+                        }
+                        startActivity(intent)
+                        status.text = "Choose AWE Depth Wallpaper in Android's preview, then tap Set wallpaper."
+                    } catch (error: Exception) {
+                        status.text = "Could not open wallpaper preview: ${error.message ?: "unknown error"}"
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    progress.visibility = View.GONE
+                    status.text = "Could not prepare wallpaper: ${error.message ?: "unknown error"}"
+                }
+            }
+        }
+    }
+
+    private fun writePrivateBitmap(bitmap: Bitmap, name: String) {
+        openFileOutput(name, MODE_PRIVATE).use { output ->
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                "Could not encode ${name}."
+            }
+            output.flush()
         }
     }
 
