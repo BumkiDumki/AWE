@@ -3,6 +3,7 @@ package com.awe.wallpaper
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.Closeable
 import java.io.FileInputStream
@@ -14,37 +15,93 @@ class DepthEstimator(context: Context) : Closeable {
     private val interpreter: Interpreter
 
     init {
-        val modelFile = context.assets.openFd("midas_small.tflite")
-        val model = FileInputStream(modelFile.fileDescriptor).channel.map(
-            FileChannel.MapMode.READ_ONLY,
-            modelFile.startOffset,
-            modelFile.declaredLength
+        val mappedModel = context.assets.openFd("midas_small.tflite").use { asset ->
+            FileInputStream(asset.fileDescriptor).channel.map(
+                FileChannel.MapMode.READ_ONLY,
+                asset.startOffset,
+                asset.declaredLength
+            )
+        }
+        interpreter = Interpreter(
+            mappedModel,
+            Interpreter.Options().apply { setNumThreads(4) }
         )
-        val options = Interpreter.Options().apply { setNumThreads(4) }
-        interpreter = Interpreter(model, options)
-        require(interpreter.getInputTensor(0).shape().contentEquals(intArrayOf(1, 256, 256, 3))) {
-            "Unexpected MiDaS input shape: ${interpreter.getInputTensor(0).shape().contentToString()}"
+
+        val inputShape = interpreter.getInputTensor(0).shape()
+        require(inputShape.size == 4 && inputShape[0] == 1) {
+            "Unsupported model input shape: ${inputShape.contentToString()}"
         }
     }
 
     fun estimate(source: Bitmap): Bitmap {
-        val inputBitmap = Bitmap.createScaledBitmap(source, 256, 256, true)
-        val input = ByteBuffer.allocateDirect(1 * 256 * 256 * 3).order(ByteOrder.nativeOrder())
-        val pixel = IntArray(256 * 256)
-        inputBitmap.getPixels(pixel, 0, 256, 0, 0, 256, 256)
-        for (color in pixel) {
-            input.put(Color.red(color).toByte())
-            input.put(Color.green(color).toByte())
-            input.put(Color.blue(color).toByte())
+        val inputTensor = interpreter.getInputTensor(0)
+        val shape = inputTensor.shape()
+        val isNchw = shape[1] == 3
+        val height = if (isNchw) shape[2] else shape[1]
+        val width = if (isNchw) shape[3] else shape[2]
+        val channels = if (isNchw) shape[1] else shape[3]
+        require(channels == 3 && width > 0 && height > 0) {
+            "Unsupported model input layout: ${shape.contentToString()}"
+        }
+
+        val resized = Bitmap.createScaledBitmap(source, width, height, true)
+        val pixels = IntArray(width * height)
+        resized.getPixels(pixels, 0, width, 0, 0, width, height)
+
+        val input = ByteBuffer.allocateDirect(width * height * 3 * 4)
+            .order(ByteOrder.nativeOrder())
+
+        fun writeChannel(value: Int) {
+            when (inputTensor.dataType()) {
+                DataType.UINT8 -> input.put(value.toByte())
+                DataType.FLOAT32 -> input.putFloat((value / 127.5f) - 1f)
+                else -> error("Unsupported model input type: ${inputTensor.dataType()}")
+            }
+        }
+
+        if (isNchw) {
+            for (channel in 0..2) {
+                for (color in pixels) {
+                    val value = when (channel) {
+                        0 -> Color.red(color)
+                        1 -> Color.green(color)
+                        else -> Color.blue(color)
+                    }
+                    writeChannel(value)
+                }
+            }
+        } else {
+            for (color in pixels) {
+                writeChannel(Color.red(color))
+                writeChannel(Color.green(color))
+                writeChannel(Color.blue(color))
+            }
         }
         input.rewind()
 
-        val output = Array(1) { Array(256) { FloatArray(256) } }
-        interpreter.run(input, output)
+        val outputTensor = interpreter.getOutputTensor(0)
+        val outputShape = outputTensor.shape()
+        val outputCount = outputShape.fold(1) { total, dimension -> total * dimension }
+        val outputBuffer = ByteBuffer.allocateDirect(outputCount * 4)
+            .order(ByteOrder.nativeOrder())
+        interpreter.run(input, outputBuffer)
+        outputBuffer.rewind()
+
+        val values = FloatArray(outputCount)
+        when (outputTensor.dataType()) {
+            DataType.FLOAT32 -> for (i in values.indices) values[i] = outputBuffer.float
+            DataType.UINT8 -> {
+                val quant = outputTensor.quantizationParams()
+                for (i in values.indices) {
+                    values[i] = (outputBuffer.get().toInt() and 0xFF - quant.zeroPoint) * quant.scale
+                }
+            }
+            else -> error("Unsupported model output type: ${outputTensor.dataType()}")
+        }
 
         var min = Float.POSITIVE_INFINITY
         var max = Float.NEGATIVE_INFINITY
-        for (row in output[0]) for (value in row) {
+        for (value in values) {
             if (value.isFinite()) {
                 min = minOf(min, value)
                 max = maxOf(max, value)
@@ -54,16 +111,20 @@ class DepthEstimator(context: Context) : Closeable {
             "The model returned an invalid depth map."
         }
 
-        val colors = IntArray(256 * 256)
-        val range = max - min
-        for (y in 0 until 256) {
-            for (x in 0 until 256) {
-                val normalized = ((output[0][y][x] - min) / range).coerceIn(0f, 1f)
-                val shade = (normalized * 255f).toInt()
-                colors[y * 256 + x] = Color.rgb(shade, shade, shade)
-            }
+        val depthWidth = outputShape.last()
+        val depthHeight = if (outputShape.size >= 3) outputShape[outputShape.size - 2] else outputCount / depthWidth
+        require(depthWidth * depthHeight == outputCount) {
+            "Unexpected depth output shape: ${outputShape.contentToString()}"
         }
-        return Bitmap.createBitmap(colors, 256, 256, Bitmap.Config.ARGB_8888)
+
+        val colors = IntArray(outputCount)
+        val range = max - min
+        for (i in values.indices) {
+            val normalized = ((values[i] - min) / range).coerceIn(0f, 1f)
+            val shade = (normalized * 255f).toInt()
+            colors[i] = Color.rgb(shade, shade, shade)
+        }
+        return Bitmap.createBitmap(colors, depthWidth, depthHeight, Bitmap.Config.ARGB_8888)
     }
 
     override fun close() {
