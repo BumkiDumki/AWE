@@ -28,8 +28,6 @@ class MainActivity : Activity() {
     private lateinit var saveButton: Button
     private var latestDepth: Bitmap? = null
 
-    private val pickPhoto = registerForActivityResultCompat()
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -94,8 +92,6 @@ class MainActivity : Activity() {
         root.addView(scroll)
         setContentView(root)
     }
-
-    private fun registerForActivityResultCompat(): Unit = Unit
 
     private fun openPhotoPicker() {
         val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
