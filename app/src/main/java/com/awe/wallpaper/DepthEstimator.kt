@@ -54,7 +54,17 @@ class DepthEstimator(context: Context) : Closeable {
         fun writeChannel(value: Int) {
             when (inputTensor.dataType()) {
                 DataType.UINT8 -> input.put(value.toByte())
-                DataType.FLOAT32 -> input.putFloat((value / 127.5f) - 1f)
+                DataType.FLOAT32 -> {
+                    val channelIndex = when (input.position() % 12) {
+                        0, 1, 2, 3 -> 0
+                        4, 5, 6, 7 -> 1
+                        else -> 2
+                    }
+                    val normalized = value / 255f
+                    val mean = floatArrayOf(0.485f, 0.456f, 0.406f)[channelIndex]
+                    val std = floatArrayOf(0.229f, 0.224f, 0.225f)[channelIndex]
+                    input.putFloat((normalized - mean) / std)
+                }
                 else -> error("Unsupported model input type: ${inputTensor.dataType()}")
             }
         }
@@ -128,7 +138,17 @@ class DepthEstimator(context: Context) : Closeable {
             val shade = (normalized * 255f).toInt()
             colors[i] = Color.rgb(shade, shade, shade)
         }
-        return Bitmap.createBitmap(colors, depthWidth, depthHeight, Bitmap.Config.ARGB_8888)
+        val depthBitmap = Bitmap.createBitmap(
+            colors,
+            depthWidth,
+            depthHeight,
+            Bitmap.Config.ARGB_8888
+        )
+        return if (depthBitmap.width == source.width && depthBitmap.height == source.height) {
+            depthBitmap
+        } else {
+            Bitmap.createScaledBitmap(depthBitmap, source.width, source.height, true)
+        }
     }
 
     override fun close() {
