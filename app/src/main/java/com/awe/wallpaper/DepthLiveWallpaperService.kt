@@ -27,6 +27,7 @@ class DepthLiveWallpaperService : WallpaperService() {
 
     inner class DepthEngine : Engine(), SensorEventListener {
         private val sensorManager by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
+        private val rotationSensor by lazy { sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) }
         private val accelerometer by lazy { sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }
         private val thread = HandlerThread("AWE-Wallpaper").apply { start() }
         private val handler = Handler(thread.looper)
@@ -35,6 +36,11 @@ class DepthLiveWallpaperService : WallpaperService() {
         @Volatile private var motionY = 0f
         private var visible = false
         private var surfaceReady = false
+        private var baselinePitch: Float? = null
+        private var baselineRoll: Float? = null
+        private val rotationMatrix = FloatArray(9)
+        private val remappedMatrix = FloatArray(9)
+        private val orientation = FloatArray(3)
         private val frame = object : Runnable {
             override fun run() {
                 if (!visible || !surfaceReady) return
@@ -69,7 +75,10 @@ class DepthLiveWallpaperService : WallpaperService() {
         override fun onVisibilityChanged(isVisible: Boolean) {
             visible = isVisible
             if (isVisible) {
-                accelerometer?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+                baselinePitch = null
+                baselineRoll = null
+                val sensor = rotationSensor ?: accelerometer
+                sensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
                 if (surfaceReady) { handler.removeCallbacks(frame); handler.post(frame) }
             } else {
                 sensorManager.unregisterListener(this)
@@ -79,10 +88,43 @@ class DepthLiveWallpaperService : WallpaperService() {
         }
 
         override fun onSensorChanged(event: SensorEvent) {
-            if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-            // Amplify ordinary tilts while retaining a hard, stable motion limit.
-            val targetX = (-event.values[0] / SensorManager.GRAVITY_EARTH * 2.4f).coerceIn(-1f, 1f)
-            val targetY = (event.values[1] / SensorManager.GRAVITY_EARTH * 2.4f).coerceIn(-1f, 1f)
+            val pitch: Float
+            val roll: Float
+            if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+                SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+                val rotation = (getSystemService(WINDOW_SERVICE) as android.view.WindowManager)
+                    .defaultDisplay.rotation
+                val (axisX, axisY) = when (rotation) {
+                    android.view.Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
+                    android.view.Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
+                    android.view.Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
+                    else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
+                }
+                SensorManager.remapCoordinateSystem(rotationMatrix, axisX, axisY, remappedMatrix)
+                SensorManager.getOrientation(remappedMatrix, orientation)
+                pitch = orientation[1]
+                roll = orientation[2]
+            } else if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+                // Fallback for devices without a rotation-vector sensor.
+                val ax = event.values[0]
+                val ay = event.values[1]
+                val az = event.values[2]
+                pitch = kotlin.math.atan2(-ax, kotlin.math.sqrt(ay * ay + az * az))
+                roll = kotlin.math.atan2(ay, kotlin.math.sqrt(ax * ax + az * az))
+            } else {
+                return
+            }
+
+            if (baselinePitch == null || baselineRoll == null) {
+                baselinePitch = pitch
+                baselineRoll = roll
+                return
+            }
+            val deltaPitch = pitch - (baselinePitch ?: pitch)
+            val deltaRoll = roll - (baselineRoll ?: roll)
+            // Independent pitch and roll channels allow full up/down and left/right tilt.
+            val targetX = (deltaRoll / 0.45f * 1.35f).coerceIn(-1f, 1f)
+            val targetY = (-deltaPitch / 0.45f * 1.35f).coerceIn(-1f, 1f)
             motionX = motionX * 0.82f + targetX * 0.18f
             motionY = motionY * 0.82f + targetY * 0.18f
         }
