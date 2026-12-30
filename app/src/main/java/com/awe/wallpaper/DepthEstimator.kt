@@ -93,7 +93,7 @@ class DepthEstimator(context: Context) : Closeable {
             DataType.UINT8 -> {
                 val quant = outputTensor.quantizationParams()
                 for (i in values.indices) {
-                    values[i] = (outputBuffer.get().toInt() and 0xFF - quant.zeroPoint) * quant.scale
+                    values[i] = ((outputBuffer.get().toInt() and 0xFF) - quant.zeroPoint) * quant.scale
                 }
             }
             else -> error("Unsupported model output type: ${outputTensor.dataType()}")
@@ -111,8 +111,12 @@ class DepthEstimator(context: Context) : Closeable {
             "The model returned an invalid depth map."
         }
 
-        val depthWidth = outputShape.last()
-        val depthHeight = if (outputShape.size >= 3) outputShape[outputShape.size - 2] else outputCount / depthWidth
+        val spatialDimensions = outputShape.filter { it > 1 }
+        require(spatialDimensions.size >= 2) {
+            "Unexpected depth output shape: ${outputShape.contentToString()}"
+        }
+        val depthHeight = spatialDimensions[spatialDimensions.size - 2]
+        val depthWidth = spatialDimensions.last()
         require(depthWidth * depthHeight == outputCount) {
             "Unexpected depth output shape: ${outputShape.contentToString()}"
         }
