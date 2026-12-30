@@ -80,8 +80,9 @@ class DepthLiveWallpaperService : WallpaperService() {
 
         override fun onSensorChanged(event: SensorEvent) {
             if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-            val targetX = (-event.values[0] / SensorManager.GRAVITY_EARTH).coerceIn(-1f, 1f)
-            val targetY = (event.values[1] / SensorManager.GRAVITY_EARTH).coerceIn(-1f, 1f)
+            // Amplify ordinary tilts while retaining a hard, stable motion limit.
+            val targetX = (-event.values[0] / SensorManager.GRAVITY_EARTH * 2.4f).coerceIn(-1f, 1f)
+            val targetY = (event.values[1] / SensorManager.GRAVITY_EARTH * 2.4f).coerceIn(-1f, 1f)
             motionX = motionX * 0.82f + targetX * 0.18f
             motionY = motionY * 0.82f + targetY * 0.18f
         }
@@ -204,6 +205,6 @@ private class DepthRenderer(
 
     companion object {
         private const val VERTEX = "attribute vec2 aPosition; attribute vec2 aTexCoord; varying vec2 vUv; void main(){ gl_Position=vec4(aPosition,0.0,1.0); vUv=aTexCoord; }"
-        private const val FRAGMENT = "precision mediump float; varying vec2 vUv; uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform vec2 uMotion; uniform float uImageAspect; uniform float uViewAspect; void main(){ vec2 uv=vUv; if(uImageAspect>uViewAspect){ float scale=uViewAspect/uImageAspect; uv.x=(uv.x-0.5)*scale+0.5; } else { float scale=uImageAspect/uViewAspect; uv.y=(uv.y-0.5)*scale+0.5; } float d=texture2D(uDepth,uv).r; vec2 displaced=uv+(d-0.5)*uMotion*0.055; displaced=clamp(displaced,vec2(0.002),vec2(0.998)); gl_FragColor=texture2D(uPhoto,displaced); }"
+        private const val FRAGMENT = "precision mediump float; varying vec2 vUv; uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform vec2 uMotion; uniform float uImageAspect; uniform float uViewAspect; void main(){ vec2 uv=vUv; if(uImageAspect>uViewAspect){ float scale=uViewAspect/uImageAspect; uv.x=(uv.x-0.5)*scale+0.5; } else { float scale=uImageAspect/uViewAspect; uv.y=(uv.y-0.5)*scale+0.5; } uv=(uv-0.5)*0.90+0.5; float d=texture2D(uDepth,uv).r; float centeredDepth=clamp((d-0.5)*1.35,-0.70,0.70); vec2 displaced=uv+centeredDepth*uMotion*0.14; displaced=clamp(displaced,vec2(0.002),vec2(0.998)); gl_FragColor=texture2D(uPhoto,displaced); }"
     }
 }
