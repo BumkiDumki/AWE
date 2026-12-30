@@ -15,7 +15,7 @@ android {
         versionName '0.1.0'
     }
 
-    buildTypes {
+    androidResources {\n        noCompress += 'tflite'\n    }\n\n    buildTypes {
         release {
             minifyEnabled false
         }
