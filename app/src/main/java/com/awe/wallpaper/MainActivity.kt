@@ -5,8 +5,10 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
+import androidx.exifinterface.media.ExifInterface
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -130,11 +132,23 @@ class MainActivity : Activity() {
 
         executor.execute {
             try {
-                val bitmap = contentResolver.openInputStream(uri).use { stream ->
+                val orientationDegrees = contentResolver.openInputStream(uri).use { stream ->
+                    requireNotNull(stream) { "Could not read photo metadata." }
+                    ExifInterface(stream).rotationDegrees
+                }
+                val decoded = contentResolver.openInputStream(uri).use { stream ->
                     requireNotNull(stream) { "Could not open the selected photo." }
                     BitmapFactory.decodeStream(stream)
                 } ?: error("The selected image could not be decoded.")
 
+                val bitmap = if (orientationDegrees != 0) {
+                    val matrix = Matrix().apply { postRotate(orientationDegrees.toFloat()) }
+                    Bitmap.createBitmap(
+                        decoded, 0, 0, decoded.width, decoded.height, matrix, true
+                    ).also { if (it !== decoded) decoded.recycle() }
+                } else {
+                    decoded
+                }
                 val scaled = downscale(bitmap, 2048)
                 val depth = DepthEstimator(this).use { it.estimate(scaled) }
 
