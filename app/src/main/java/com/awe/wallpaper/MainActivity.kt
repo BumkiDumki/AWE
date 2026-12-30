@@ -15,8 +15,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
-import java.io.File
-import java.io.FileOutputStream
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -105,6 +103,21 @@ class MainActivity : Activity() {
     @Deprecated("Uses the system document picker for broad Android compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode == REQUEST_SAVE) {
+            if (resultCode != RESULT_OK) {
+                status.text = "Save cancelled."
+                return
+            }
+            val destination = data?.data
+            if (destination == null) {
+                status.text = "Save failed: no destination was selected."
+                return
+            }
+            writeDepthMap(destination)
+            return
+        }
+
         if (requestCode != REQUEST_IMAGE || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         processPhoto(uri)
@@ -143,13 +156,43 @@ class MainActivity : Activity() {
     }
 
     private fun saveDepthMap() {
-        val bitmap = latestDepth ?: return
+        if (latestDepth == null) {
+            status.text = "Generate a depth map before saving."
+            return
+        }
+
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/png"
+            putExtra(Intent.EXTRA_TITLE, "AWE-depth.png")
+        }
+
         try {
-            val file = File(getExternalFilesDir(null), "AWE-depth.png")
-            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            status.text = "Saved depth map to app storage: ${file.name}"
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_SAVE)
         } catch (error: Exception) {
-            status.text = "Save failed: ${error.message}"
+            status.text = "Could not open the save dialog: ${error.message ?: "unknown error"}"
+        }
+    }
+
+    private fun writeDepthMap(destination: Uri) {
+        val bitmap = latestDepth ?: run {
+            status.text = "The depth map is no longer available. Generate it again."
+            return
+        }
+
+        try {
+            val output = contentResolver.openOutputStream(destination, "w")
+                ?: error("Android could not open the selected destination.")
+            output.use {
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) {
+                    "PNG encoding failed."
+                }
+                it.flush()
+            }
+            status.text = "Depth map saved successfully as PNG."
+        } catch (error: Exception) {
+            status.text = "Save failed: ${error.message ?: "unknown error"}"
         }
     }
 
@@ -195,5 +238,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_IMAGE = 1001
+        private const val REQUEST_SAVE = 1002
     }
 }
